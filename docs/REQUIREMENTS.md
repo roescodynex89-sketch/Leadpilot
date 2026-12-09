@@ -2,9 +2,9 @@
 
 **Product:** LeadPilot — AI Lead Research & Website Intelligence Platform  
 **Document:** REQUIREMENTS.md  
-**Version:** 0.2  
-**Status:** Draft  
-**Date:** 8 December 2026
+**Version:** 1.0  
+**Status:** Locked for final review  
+**Date:** 9 December 2026
 
 ---
 
@@ -50,6 +50,14 @@ The underlying data model should support future organization-based multi-tenancy
 
 The MVP will not include team collaboration, billing, automated email sending, or a general-purpose CRM.
 
+### 1.5 Project Context
+
+LeadPilot is a portfolio project. It must:
+
+- Run on free-tier services only, with no credit card.
+- Be easy for a reviewer to try, through a demo account with sample data.
+- Stay clean, tested and documented, without enterprise compliance programs.
+
 ---
 
 ## 2. Functional Requirements
@@ -65,19 +73,25 @@ Functional requirements describe the actions and capabilities the system must pr
 - Authentication credentials must never be exposed to the frontend.
 - Passwords must be securely hashed.
 - Users must only access their own authorized workspace data.
+- Users must be able to reset a forgotten password through an emailed, single-use, expiring link. The response must not reveal whether the email has an account.
+- Email verification and account deletion are P1.
 
 ### FR-02: Lead Discovery
 
 - Users must be able to search businesses by name, industry, location, and keyword.
-- Users must be able to add a lead manually using a business name and website URL.
+- Users must be able to add a lead manually using a business name. The website URL is optional.
+- A lead without a website must be saved and flagged "No website". It is not audited or scored until a website is added.
 - Users must be able to import leads through CSV.
 - The system must normalize website domains before duplicate detection.
 - Duplicate leads must be identified before saving.
 - Users must be able to review search results before importing them.
 - Lead discovery must use an approved and permitted data provider.
 - Provider integration must be replaceable without changing core lead management logic.
+- Saving a lead that has a website must start the analysis chain (FR-09).
+- Users must be able to edit a lead's name, website, industry, location and contact. Changing the website marks earlier results outdated and restarts the analysis chain.
+- Users must be able to archive a lead (hidden from lists, excluded from analytics, restorable) and permanently delete it after confirmation.
 
-**Initial provider:** TBD.
+**Initial provider:** OpenStreetMap through the Overpass API, with Nominatim for place names. Results without a website are saved and flagged "No website". The `duckduckgo-search` library is not used in the MVP because it scrapes search results and may breach the source's terms. OpenStreetMap attribution (ODbL) must be shown.
 
 Manual entry and CSV import must work independently of the external discovery provider.
 
@@ -110,13 +124,16 @@ Each audit finding must include:
 
 A failed or unavailable check must never be presented as a successful check.
 
+Severity must be one of `high`, `medium`, `low` or `info`. Thresholds are defined in the scoring specification; PRD section 7.2 gives examples.
+
 The system must support:
 
-- Audit job creation.
+- Audit job creation, started automatically when a lead with a website is saved.
 - Audit progress visibility.
 - Audit completion status.
 - Failed and partially completed audit states.
 - Audit result history.
+- A manual Re-run Analysis that keeps earlier results.
 
 ### FR-04: AI Business Research
 
@@ -132,13 +149,16 @@ The system must support:
 
 ### FR-05: AI Lead Scoring
 
-- Every eligible lead must be assigned an opportunity score between 0 and 100.
+- Every eligible lead must be assigned an opportunity score between 0 and 100. A lead is eligible when it has a website and has been through the analysis chain. If audit or research evidence is missing, the score is marked incomplete.
 - The score must be calculated using transparent rules.
 - The LLM must explain the score but must not independently determine the numeric score.
 - The system must display the score breakdown.
 - The system must display the top three scoring reasons.
 - Missing evidence must not be treated as positive evidence.
 - Incomplete scoring must be clearly identified.
+- The fit factor must use the user's onboarding profile (services, industries, locations).
+- Scores must be recalculated automatically when the profile changes. Recalculation must not re-run audits or research.
+- Contact and activity evidence must come only from public business information on the lead's own website or the approved data source.
 
 **Proposed scoring weights:**
 
@@ -150,7 +170,7 @@ The system must support:
 | Public business contact availability | 10 |
 | **Total** | **100** |
 
-Exact sub-factor calculations and thresholds must be documented in a separate scoring specification before implementation.
+Exact sub-factor rules and thresholds are defined in `SCORING-SPEC.md` (rule version `v1`).
 
 ### FR-06: AI Outreach Generator
 
@@ -158,7 +178,10 @@ Exact sub-factor calculations and thresholds must be documented in a separate sc
 - Drafts must use business research and actual website audit findings.
 - Outreach claims must be traceable to supporting evidence.
 - Users must be able to review generated drafts.
-- Users must be able to copy generated drafts.
+- Users must be able to edit a draft in the app. Both the generated and the edited text must be stored.
+- Users must be able to copy a draft or export it as plain text.
+- Every draft must include a standard opt-out line and placeholders for sender name and business address. Copy and export must warn if any placeholder is unfilled.
+- Draft status must be `generated`, `edited` or `copied`.
 - Leads marked `Do Not Contact` must not receive generated outreach drafts.
 - The system must not send emails automatically.
 
@@ -168,6 +191,13 @@ The system must support these pipeline stages:
 
 `New → Contacted → Replied → Meeting → Won / Lost`
 
+Movement between stages is unrestricted:
+
+- A lead may skip stages and move backward.
+- Won and Lost can be reached from any stage.
+- Moving out of Won or Lost reopens the lead.
+- Every move is recorded in status history.
+
 Users must be able to:
 
 - View all saved leads.
@@ -176,7 +206,7 @@ Users must be able to:
 - Add notes.
 - Record manual communication activities.
 - View status history.
-- Mark a lead as `Do Not Contact`.
+- Mark a lead as `Do Not Contact`. The flag is stored by normalized domain, survives archive, deletion and re-import, and can be removed only by the user after confirmation.
 - Filter leads by status.
 
 ### FR-08: Analytics & Reports
@@ -189,7 +219,22 @@ The dashboard must display:
 - Meetings scheduled.
 - Won leads.
 - Lost leads.
-- Conversion rates between pipeline stages.
+- Conversion rates, calculated as follows.
+
+| Rate | Formula |
+|---|---|
+| Overall conversion | Leads currently Won / total leads added × 100 |
+| Outreach reply rate | Leads that reached Replied or later / leads that reached Contacted or later × 100 |
+| Stage to stage | Leads that reached the next stage / leads that reached the current stage × 100, for Contacted → Replied → Meeting → Won |
+
+Counting rules:
+
+- "Reached" is based on status history, so moving back does not remove it.
+- Reaching a later stage counts the earlier ones.
+- Lost alone does not count as a reply; Replied followed by Lost does.
+- Won and Lost totals use the current status.
+- Archived and deleted leads are excluded.
+- A zero denominator shows "No data".
 
 Post-MVP reporting may include:
 
@@ -206,12 +251,49 @@ Post-MVP reporting may include:
 - Jobs must support timeout and resource limits.
 - Job execution must be observable.
 - Users must receive clear status information.
+- Saving a lead with a website must queue an analysis chain: audit, then research, then scoring. Each step starts when the previous one finishes.
+- If the audit is `failed`, research runs only when readable content was captured, and the score is marked incomplete.
+- Outreach drafts must never be generated automatically.
+- Re-run Analysis repeats the whole chain, keeps earlier results, and is disabled while a chain is queued or running.
+- A job that times out ends as `failed` with reason `timeout`. Cancelling jobs is not supported in the MVP. Archiving or deleting a lead discards results of its running jobs.
+- Bulk imports must respect per-user and global concurrency and usage limits. Jobs wait in the queue.
+- Job state must be stored in PostgreSQL so jobs survive a server restart or sleep. On startup, jobs left `queued` or `running` beyond a threshold must be requeued.
 
 BullMQ will manage Node.js background jobs.
 
 Node.js workers will communicate with the Python FastAPI research service.
 
 Express.js and Prisma will own application database writes.
+
+LLM calls run in the Node workers (LangChain.js). The Python service only crawls and audits.
+
+### FR-10: Onboarding and Fit Profile
+
+- After registration the user must complete a one-step onboarding screen before using the application.
+- The screen collects services offered, target industries and target locations, with at least one value in each.
+- Protected pages must redirect to onboarding until it is saved.
+- The user must be able to edit these values in Settings at any time. Saving changes triggers score recalculation (FR-05).
+- Profile data must be visible only to its owner.
+
+### FR-11: Usage Quotas
+
+- Each user has configurable quotas. Defaults: 30 analyses per month, 10 per day, and 30 draft generations per month.
+- One analysis is one pass through audit, research and scoring. A re-run counts. Recalculating scores after a profile change does not.
+- Saving or importing more than 10 leads at once must ask for confirmation, showing how many analyses would start and how many remain in the quota.
+- Leads beyond the remaining quota, or declined at confirmation, must be saved flagged "Not analyzed". The user can start their analysis later with an Analyze button.
+- A global daily budget for LLM tokens and PageSpeed calls must exist. When a provider limit or the budget is hit, jobs wait and retry with backoff, and the user sees "Waiting for AI capacity".
+- Quota use and reset times must be visible in the interface.
+- Usage must be recorded per user.
+
+### FR-12: Demo Mode
+
+- The landing page must offer "Try the demo", which signs in to a shared demo account without registration.
+- The demo account must be seeded with about 12 fictional sample leads covering every pipeline stage, each with a stored audit, research, score and draft, so nothing needs a live API call to look complete.
+- Seeding must be a repeatable script, also used for local development.
+- Demo data must reset every 24 hours. A reset on the first request after the deadline is acceptable.
+- Demo users must not be able to change the email or password. Live analysis in the demo is limited by a small shared daily quota (5 per day).
+- A banner must tell demo users that data resets.
+- Seeding and reset must never touch other users' data.
 
 ---
 
@@ -247,6 +329,7 @@ Express.js and Prisma will own application database writes.
 - Failed checks must not be marked as passed.
 - Database operations must preserve data integrity.
 - Audit failures must not corrupt existing lead records.
+- Backups rely on the database host's history window (about 6 hours on Neon's free plan). This is not a long-term backup.
 
 ### 3.4 Scalability
 
@@ -273,6 +356,7 @@ Express.js and Prisma will own application database writes.
 - Audit findings must be understandable.
 - Lead scores must include explanations.
 - AI-generated content must be editable or copyable before use.
+- Supported browsers: current versions of Chrome, Edge, Firefox and Safari.
 
 ### 3.7 Cost Control
 
@@ -282,6 +366,17 @@ Express.js and Prisma will own application database writes.
 - Page count, file size, and request duration must be limited.
 - External provider usage must respect its plan and quota.
 - Usage limits must be configurable.
+- Automatic analysis must not run without limit: bulk imports and searches must respect per-user usage limits, and the user must be told when jobs are waiting or blocked.
+- No feature may need a paid service or a credit card.
+- All provider limits must be configuration values, because free limits change.
+
+### 3.8 Portfolio and Documentation
+
+- A README with an architecture diagram, setup steps, and a short demo walkthrough.
+- One-command local setup (Docker Compose), an `.env.example`, and a seed script.
+- API documentation (OpenAPI).
+- Automated tests for URL and redirect validation, scoring rules, conversion formulas and tenant isolation, run in CI (GitHub Actions).
+- No SSO, audit-log exports or formal compliance programs.
 
 ---
 
@@ -299,6 +394,9 @@ Express.js and Prisma will own application database writes.
 | F-08 | Analytics | Monitor lead and conversion metrics |
 | F-09 | Background Jobs | Process long-running tasks |
 | F-10 | Security & Validation | Protect URLs, data, and external requests |
+| F-11 | Onboarding & Fit Profile | Collect services, industries and locations used for scoring |
+| F-12 | Usage Quotas | Keep usage inside free API limits |
+| F-13 | Demo Mode | Shared demo account with sample data |
 
 ---
 
@@ -313,6 +411,15 @@ Priority definitions:
 | Feature | Priority | MVP |
 |---|---|---|
 | Authentication | P0 | Yes |
+| Password reset | P0 | Yes |
+| Onboarding and fit profile | P0 | Yes |
+| Automatic analysis chain | P0 | Yes |
+| Re-run Analysis | P0 | Yes |
+| Draft editing, opt-out line and plain-text export | P0 | Yes |
+| Usage quotas | P0 | Yes |
+| Demo mode and seed data | P0 | Yes |
+| README, diagrams, tests and CI | P0 | Yes |
+| Lead edit, archive and delete | P0 | Yes |
 | Manual lead entry | P0 | Yes |
 | CSV import | P0 | Yes |
 | External lead discovery | P0 | Yes, after provider approval |
@@ -328,6 +435,11 @@ Priority definitions:
 | Outreach drafts | P0 | Yes |
 | CRM pipeline | P0 | Yes |
 | Basic analytics | P0 | Yes |
+| Email verification | P1 | No |
+| Account deletion | P1 | No |
+| Outreach tone and language selection | P1 | No |
+| Proposal and follow-up generation | P1 | No |
+| Industry and location breakdown | P1 | No |
 | Website screenshots | P1 | No |
 | Saved searches | P1 | No |
 | Follow-up reminders | P1 | No |
@@ -381,6 +493,7 @@ Priority definitions:
 - Manual entry must remain available.
 - External provider failures must not disable manual entry or CSV import.
 - Only permitted data sources may be used.
+- A website is optional. Leads without one are saved and flagged.
 
 ### 6.3 Website Audit
 
@@ -404,13 +517,13 @@ The following values must be configurable and approved before production:
 
 | Limit | Initial decision |
 |---|---|
-| Maximum pages per audit | TBD |
-| Maximum crawl depth | TBD |
-| Per-page timeout | TBD |
+| Maximum pages per audit | 10 |
+| Maximum crawl depth | 2 |
+| Per-page timeout | 15 seconds |
 | Total audit timeout | Target under 3 minutes |
-| Concurrent audits | Configurable |
-| Maximum response size | Configurable |
-| Redirect limit | Configurable |
+| Concurrent audits | 2 locally, 1 on Render (512 MB); configurable |
+| Maximum response size | 2 MB per page |
+| Redirect limit | 5 |
 
 The crawler must respect robots.txt and domain rate limits.
 
@@ -441,7 +554,7 @@ It must not bypass CAPTCHAs, authentication, or access restrictions.
 **Input:**
 - Website audit findings.
 - Business research.
-- Service fit information.
+- User fit profile (services, industries, locations).
 - Business activity evidence.
 - Public contact availability.
 
@@ -512,7 +625,7 @@ It must not bypass CAPTCHAs, authentication, or access restrictions.
 **Business rules:**
 - Analytics must be based on stored records.
 - Empty datasets must show an empty state.
-- Conversion calculations must use clearly defined denominators.
+- Conversion calculations must use the formulas and counting rules in FR-08.
 
 ---
 
@@ -525,12 +638,14 @@ The MVP supports a single-user workspace experience.
 | Action | Authenticated User | Unauthenticated Visitor |
 |---|---|---|
 | View public landing page | Yes | Yes |
-| Register | Yes | Yes |
+| Register | No (already signed in) | Yes |
 | Sign in | Yes | Yes |
+| Try the demo | No (already signed in) | Yes |
 | View own dashboard | Yes | No |
 | Create leads | Yes | No |
 | Import CSV | Yes | No |
-| Run website audit | Yes | No |
+| Re-run analysis | Yes | No |
+| Edit fit profile | Yes | No |
 | View research | Yes | No |
 | Generate outreach draft | Yes | No |
 | Update CRM | Yes | No |
@@ -565,10 +680,13 @@ Team roles and collaboration are outside MVP scope.
 | Email | String | Valid email format |
 | Password | String | Must satisfy password policy |
 | Business name | String | Required for manual lead entry |
-| Website URL | URL | Valid public HTTP/HTTPS URL |
+| Website URL | URL | Optional; valid public HTTP/HTTPS URL when provided |
 | Industry | String | Optional |
 | Location | String | Optional |
 | Keyword | String | Optional search input |
+| Services offered | List of strings | Required at onboarding, at least one |
+| Target industries | List of strings | Required at onboarding, at least one |
+| Target locations | List of strings | Required at onboarding, at least one |
 | CSV file | File | Supported CSV format |
 | Lead status | Enum | Valid pipeline stage |
 | Notes | String | Length limited |
@@ -594,7 +712,9 @@ Team roles and collaboration are outside MVP scope.
 - Report invalid rows to the user.
 - Limit upload size and row count.
 
-Exact CSV limits must be configurable.
+Columns: `Business Name` (required), `Website` (optional), `Email` (optional). Header matching ignores case and extra spaces. Other columns are ignored. An `Email` value is stored as the lead's public business contact.
+
+Limits (configurable): 1 MB and 100 rows per file. A file with more than 10 valid rows triggers the bulk confirmation in FR-11.
 
 ---
 
@@ -686,6 +806,7 @@ Background job responses should expose:
 ### 10.2 Lead Validation
 
 - Business name must not be empty.
+- Services, target industries and target locations must each have at least one value at onboarding.
 - Website URL must be valid when provided.
 - Normalize domains consistently.
 - Detect duplicate leads.
@@ -739,11 +860,16 @@ Background job responses should expose:
 | LLM API unavailable | Preserve existing data and report failure |
 | Invalid LLM output | Reject malformed output |
 | Redis unavailable | Report job submission failure |
-| Job timeout | Mark job failed or timed out |
+| Job timeout | Mark job `failed` with reason `timeout` |
 | CSV invalid | Show row-level validation errors |
 | Empty lead list | Display empty state |
 | Database unavailable | Return safe server error |
 | Do Not Contact enabled | Block outreach generation |
+| Lead has no website | Save lead, flag it, skip analysis |
+| Onboarding not completed | Redirect to onboarding |
+| Analysis quota used | Save the lead as "Not analyzed", show reset time |
+| LLM or PageSpeed rate limit | Keep the job waiting and retry with backoff |
+| Demo data reset | Show a notice and reload the data |
 
 ### 11.1 Partial Failure Handling
 
@@ -781,10 +907,13 @@ A feature is accepted only when its required behavior, validation, security, and
 - [ ] User can search through the approved provider.
 - [ ] Duplicate domains are detected.
 - [ ] Invalid lead inputs are rejected.
+- [ ] A lead can be saved without a website and is flagged.
+- [ ] A lead can be edited, archived and deleted.
 
 ### AC-03: Website Audit
 
-- [ ] User can start an audit.
+- [ ] Audit starts automatically when a lead with a website is saved.
+- [ ] User can re-run the analysis.
 - [ ] Audit runs in the background.
 - [ ] User can see job status.
 - [ ] SEO checks work.
@@ -812,19 +941,23 @@ A feature is accepted only when its required behavior, validation, security, and
 - [ ] Top three reasons are displayed.
 - [ ] LLM cannot independently change numeric scores.
 - [ ] Incomplete evidence is handled transparently.
+- [ ] Changing the fit profile recalculates scores without re-running audits.
 
 ### AC-06: Outreach Generator
 
 - [ ] User can generate an email draft.
 - [ ] Draft uses business-specific evidence.
 - [ ] User can review and copy the draft.
+- [ ] User can edit a draft and both versions are stored.
+- [ ] Every draft has an opt-out line, and copy warns about unfilled placeholders.
 - [ ] Do Not Contact leads are blocked.
 - [ ] No email is sent automatically.
 
 ### AC-07: CRM
 
 - [ ] User can update pipeline stages.
-- [ ] Status history is recorded.
+- [ ] Stages can be skipped and reversed.
+- [ ] Status history is recorded for every move.
 - [ ] User can add notes.
 - [ ] User can record manual communication.
 - [ ] Do Not Contact setting works.
@@ -833,7 +966,7 @@ A feature is accepted only when its required behavior, validation, security, and
 
 - [ ] Lead totals are accurate.
 - [ ] Pipeline counts are accurate.
-- [ ] Conversion rates use defined calculations.
+- [ ] Overall conversion, reply rate and stage-to-stage rates match the FR-08 formulas, including skipped and reversed stages.
 - [ ] Empty states work.
 - [ ] Analytics reflect stored data.
 
@@ -846,6 +979,28 @@ A feature is accepted only when its required behavior, validation, security, and
 - [ ] URL and redirect validation is tested.
 - [ ] Secrets are not committed.
 - [ ] Logs do not expose sensitive credentials.
+- [ ] Jobs survive a server restart.
+- [ ] A sample audit stays under about 400 MB of peak memory.
+
+### AC-10: Onboarding and Automatic Analysis
+
+- [ ] New users cannot reach the dashboard before completing onboarding.
+- [ ] Profile can be edited in Settings.
+- [ ] Saving a lead starts audit, research and scoring in order.
+- [ ] A failed audit does not stop the chain from finishing with an incomplete score.
+- [ ] Re-run Analysis is disabled while a chain is active.
+- [ ] Bulk imports respect usage limits.
+- [ ] Password reset links are single-use and expire.
+
+### AC-11: Quotas and Demo Mode
+
+- [ ] Analyses stop at the daily and monthly quota, and the user sees the reset time.
+- [ ] Saving more than 10 leads asks for confirmation.
+- [ ] Leads beyond the quota are saved as "Not analyzed" and can be analyzed later.
+- [ ] Provider rate limits make jobs wait, not fail.
+- [ ] "Try the demo" opens the demo account without registration.
+- [ ] The demo account shows complete sample leads without live API calls.
+- [ ] Demo data resets and other users' data is untouched.
 
 ---
 
@@ -890,7 +1045,7 @@ These features may be reconsidered in future releases.
 | Browser Automation | Playwright |
 | AI | LLM API + LangChain |
 | Charts | Recharts |
-| Deployment | Vercel + Docker/VPS |
+| Deployment | Vercel (frontend), Render free tier (backend), Neon (database); Docker Compose for local and demos |
 
 ### 14.2 Service Responsibilities
 
@@ -939,34 +1094,109 @@ Python must not independently modify application tables unless a future architec
 
 The following integrations require separate approval:
 
-- Lead discovery data provider.
-- LLM provider.
-- Lighthouse or PageSpeed Insights API.
-- Email provider, if introduced in a future version.
+- Lead discovery: OpenStreetMap, Overpass and Nominatim (approved).
+- LLM: Groq as primary and Google Gemini as fallback (approved).
+- Google PageSpeed Insights API with a free API key (approved).
+- Resend for password-reset email (approved).
+- Outreach email provider, if introduced in a future version.
 
 Provider selection, pricing, rate limits, and terms must be reviewed before integration.
+
+### 14.5 Services (all free tier, no credit card)
+
+Checked on 8 and 9 December 2026. Free limits change, so keep them in configuration.
+
+| Need | Service | Notes |
+|---|---|---|
+| Frontend | Vercel (Hobby) | Personal, non-commercial use, which fits a portfolio |
+| Express API and BullMQ worker | Render free web service | 512 MB RAM, sleeps after 15 idle minutes, about a minute to wake |
+| Python analysis service | Render free web service | Same limits |
+| Database | Neon Postgres (free) | 1 GB per project. Compute suspends after 5 idle minutes. Instant restore covers about 6 hours only |
+| Queue | Redis for BullMQ | Redis container in Docker Compose. Hosted Redis is a check before coding (section 15) |
+| LLM | Groq (primary), Google Gemini (fallback) through LangChain.js | Free limits are per model and change often |
+| Page speed | Google PageSpeed Insights API | Free API key; about 25,000 queries per day per project (third-party guide) |
+| Email | Resend (free) | 100 emails per day, 3,000 per month. Sending to any address without a verified domain is a check before coding |
+| Lead data | OpenStreetMap Overpass and Nominatim | Fair-use limits, attribution required |
+| CI | GitHub Actions | Free for public repositories |
+
+Render figures come from a September 2026 free-tier comparison by Flavio Copes.
+
+### 14.6 Deployment Topology
+
+```mermaid
+flowchart LR
+    U["Browser"] --> W["Next.js on Vercel"]
+    W -->|"/api rewrite"| A["Express API + BullMQ worker (Render)"]
+    A --> DB[("Neon Postgres")]
+    A --> R[("Redis")]
+    A -->|"HTTPS + shared secret"| F["FastAPI + Playwright (Render)"]
+    F --> PSI["PageSpeed Insights API"]
+    A --> L["Groq / Gemini"]
+    A --> M["Resend"]
+    A --> O["OpenStreetMap"]
+```
+
+- **One service for API and worker.** Render's free tier has no separate background workers, so the BullMQ worker starts beside the Express API as its own module. It can be split out later.
+- **Sleeping services.** Both Render services sleep after 15 idle minutes. Express calls the FastAPI health endpoint and retries for up to about 90 seconds before failing a job. The UI shows "Waking up the server".
+- **Job safety.** PostgreSQL is the source of truth for job state. If Redis is lost or a server restarts, queued and running jobs older than a threshold are requeued (FR-09).
+- **Service to service.** Express calls FastAPI over HTTPS with a shared secret header. Private networking on the free tier was not checked. FastAPI rejects requests without the secret and still blocks private addresses (SSRF).
+- **Cookies.** Vercel and Render are different sites. Next.js rewrites proxy `/api` to Render so the session cookie stays first-party. CORS allows only the Vercel domain.
+- **Neon.** Use the pooled connection string and a short connection retry, because compute wakes after idle.
+- **Secrets** live in Vercel and Render environment variables, never in the repository.
+- **Database writes** stay in Express and Prisma. The Python service writes nothing.
+
+### 14.7 Playwright on 512 MB
+
+The Python service must stay within Render's free memory limit.
+
+- Use Chromium's headless shell. Keep one browser per process and reuse it. Open a new context per audit, and close pages and contexts as soon as they are done.
+- Launch arguments: `--disable-dev-shm-usage`, `--disable-gpu`, `--disable-extensions`, `--disable-background-networking`, `--disable-default-apps`, `--disable-sync`, `--no-first-run`, `--mute-audio`, and `--js-flags=--max-old-space-size=256`. `--single-process` is not used because it crashes often.
+- `--no-sandbox` is usually needed in containers. Run the service as a non-root user and keep it free of secrets other than the shared secret.
+- Fetch pages with an HTTP client and parse the HTML for links and SEO checks. Use Playwright only for the mobile-layout check and for pages that need JavaScript to show content.
+- Block images, media and fonts during crawling. Use a small viewport and a device scale factor of 1. Screenshots are P1.
+- Open one page at a time. `AUDIT_CONCURRENCY` is 1 on Render and 2 locally.
+- Enforce the 15-second page limit and the 3-minute audit limit. On timeout, mark the check "Could not check".
+- Restart the browser after every 5 audits, or earlier if memory is high.
+- If memory is near the limit, return "busy" so the job retries.
+- Speed comes from the PageSpeed Insights API, not from running Lighthouse on the server.
+- Before deployment, measure peak memory on sample sites. Target: under about 400 MB.
+
+### 14.8 Local Docker Compose
+
+One `docker compose up` starts the web app, the Express API with its worker, the FastAPI service, Redis and PostgreSQL. It runs the same code as the hosted setup, loads the seed data and uses `.env.example`. Hosted Neon replaces the local PostgreSQL container in production.
 
 ---
 
 ## 15. Open Decisions
 
-The following decisions must be resolved before implementing their dependent features.
+Decided by the owner (8 and 9 December 2026):
 
-| Decision | Status |
+| Decision | Outcome |
 |---|---|
-| Initial target country | TBD |
-| Initial target industry | TBD |
-| Lead discovery provider | TBD |
-| Lead provider terms and pricing | Pending verification |
-| LLM provider | TBD |
-| Maximum pages per audit | TBD |
-| Maximum crawl depth | TBD |
-| Audit concurrency | Configurable; initial value TBD |
-| Exact scoring sub-factor rules | Pending specification |
-| Password policy | To be finalized |
-| CSV maximum file size and row count | To be finalized |
-| Data retention policy | To be finalized |
-| AI usage limits | To be finalized |
+| Target market | Global, defaulting to US, UK, Canada and Australia local service businesses; English only |
+| Lead discovery | OpenStreetMap (Overpass) |
+| LLM | Groq primary, Gemini fallback, in Node workers |
+| Page speed | Google PageSpeed Insights API plus Playwright |
+| CSV | Columns `Business Name`, `Website`, `Email`; 1 MB and 100 rows |
+| Drafts | Edit in the UI, copy or export, no sending, opt-out placeholder |
+| Scoring | Four factors: website problems 40, fit 30, activity 20, contact 10 (`SCORING-SPEC.md`) |
+| Quotas | 30 analyses per month, 10 per day, 30 drafts per month; demo 5 per day; confirmation above 10 leads |
+| Audit limits | 10 pages, depth 2, 15 s per page, 3 minutes per audit, 5 redirects, 2 MB per page |
+| Concurrency | 1 audit on Render, 2 locally |
+| Password policy | At least 10 characters, hashed with argon2 or bcrypt, no composition rules |
+| Data retention | Kept until the user deletes it; demo data resets daily |
+| Hosting | Vercel, Render free tier, Neon; Docker Compose for local and demos |
+| Backups and browsers | Neon history window; current Chrome, Edge, Firefox and Safari |
+
+Checks before coding (short tests, not design blockers):
+
+| Check | If it fails |
+|---|---|
+| Redis for BullMQ in the hosted setup: test Render's free Redis-compatible option or Upstash, and measure idle command use | Run the demo hosted with seeded data and a local queue, or use a command-light polling setting |
+| Resend: send a reset email to an address that is not the account owner | Password reset works only with a verified domain; demo account needs none |
+| Groq and Gemini: read the current free limits and set them in configuration | Lower the global daily budget |
+| Peak memory of one audit on 512 MB | Reduce pages per audit on Render or lower the page limit |
+| Render free private networking | Keep HTTPS with the shared secret |
 
 Agents must not invent permanent product decisions for these items.
 
