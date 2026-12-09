@@ -66,7 +66,8 @@ Shared response types used by the frontend go in `packages/shared` when both sid
 
 - Never return stack traces, SQL, internal IPs, or secrets.
 - Unknown JSON fields that would let a client set `organizationId`, role, score, or job status are rejected.
-- List endpoints use the filters API.md already lists. Cursor versus offset is **OPEN DECISION**. If you implement a cursor, keep it opaque and do not encode another tenant's id in a way the client must understand.
+- List endpoints use opaque cursor pagination as specified in API.md. Bind cursors to sort/filter query and use the unique row ID as the final deterministic sort key. Scope every page query to the authorized organization.
+- API error codes in API.md are stable. Return the documented code/status and error envelope; clients must not depend on message text.
 - Documented MVP routes are in API.md sections 5 through 15. Section 16 is the exclusion list. Do not implement those endpoints.
 
 ## 5. Prisma and Database Rules
@@ -77,10 +78,11 @@ Shared response types used by the frontend go in `packages/shared` when both sid
 - Every tenant query includes the caller's `organizationId`, including nested audits, findings, research, scores, drafts, jobs, and activities.
 - Transactions required for: lead create plus initial `NEW` history; status change plus history; analysis job plus quota reservation; draft persistence; demo reset.
 - Append-only history for audits, research, scores, status, and activities. Profile recalculation inserts a new score row. It does not rewrite the old one.
-- Unique constraints: normalized email, `(organizationId, normalizedDomain)` for leads when the domain is non-null, `(organizationId, normalizedDomain)` for suppressions, reset token hash.
+- Unique constraints: normalized email, one `OrganizationMembership` per user in MVP, `(organizationId, normalizedDomain)` for leads when the domain is non-null, `(organizationId, normalizedDomain)` for suppressions, reset token hash, session-token hash, and `(organizationId, operation, key)` for idempotency records.
 - Lead delete must not delete `SuppressedDomain`. Usage events remain, with `leadId` cleared if the lead row goes away.
-- Domain normalization details are **OPEN DECISION** (OD-11). Put the normalizer in one function. Do not collapse shared hosts or drop subdomains until that decision exists. Document the temporary rule in the function if you must ship a minimal normalizer for local development, and do not call it the approved rule.
-- Session table: do not add one until OD-6 is decided.
+- Use one canonical domain normalizer: submitted URL host, lowercase IDNA ASCII DNS name, no trailing dot or port, strip one leading `www.`, preserve other subdomains, and do not merge shared hosts or substitute a redirect host. Use it for leads and DNC.
+- PostgreSQL opaque sessions are approved. Persist only a hash of the session token and revoke on logout. Session lifetime, idle-versus-absolute expiry, rotation, password-reset invalidation, and CSRF token transport remain unspecified.
+- Persist idempotency keys by workspace and operation with a request fingerprint and original response. Same key/request replays; same key/different request returns `409 IDEMPOTENCY_CONFLICT`. This does not replace job recovery or enqueue reconciliation.
 - `verificationStatus` values and audit JSON shape are OD-13. Store checks so a missing result cannot be read back as `passed`.
 
 ## 6. Authentication and Authorization
@@ -88,10 +90,10 @@ Shared response types used by the frontend go in `packages/shared` when both sid
 Approved method: email and password.
 
 - Register creates the user, one organization, and one membership.
-- Password length at least 10. No composition rules. Hash with Argon2 or bcrypt. Algorithm and reset TTL are **OPEN DECISION** (OD-7). Isolate hashing in `src/security` so the choice is one module.
+- Password length at least 10. No composition rules. Hash with Argon2id in `src/security`.
 - Invalid login returns one generic `401 INVALID_CREDENTIALS`.
 - Reset request returns the same `202` body whether or not the email exists. Store only a hash of the token. Single use. Demo accounts cannot complete a reset that changes their password, and cannot change email.
-- Recommended session, not yet locked: opaque server session, cookie `HttpOnly`, `Secure` in production, `SameSite=Lax`, CSRF on cookie-authenticated mutations. Do not ship a production session design that skips CSRF. If the decision is still open, local development may use the recommendation behind a single module and must say it is not approved.
+- Use PostgreSQL-backed opaque sessions with an `HttpOnly`, `Secure` in production, `SameSite=Lax` cookie and CSRF protection for state-changing cookie-authenticated requests. CSRF token transport/protocol, cookie name/local-development attributes, session expiry, rotation, and reset invalidation remain unspecified; do not omit CSRF or invent session rules.
 - `GET /auth/session` returns `profileComplete` and `isDemo`.
 - Protected routes require a session. Application routes other than profile read and write also require a completed profile (`403 ONBOARDING_REQUIRED`).
 - Resolve the organization from membership. Never trust a client-supplied organization id.
@@ -139,7 +141,7 @@ Quotas:
 
 - Reserve one analysis for the whole chain. Redelivery must not reserve a second time for the same job.
 - Over quota: save the lead, do not enqueue, return the reset information.
-- More than 10 leads: return `409 BULK_CONFIRMATION_REQUIRED` with counts when `analysisDecision` is absent. `skip` saves them as Not analyzed. The exact retry token is **OPEN DECISION** (OD-17).
+- More than 10 leads: return `409 BULK_CONFIRMATION_REQUIRED` with counts when `analysisDecision` is absent. `skip` saves them as Not analyzed. Use a distinct idempotency key when the final request body adds `analysisDecision`; retries of an unchanged final request reuse that key. The precise confirmation-token strategy remains open.
 - Profile recalculation does not write an `ANALYSIS` usage event.
 - Draft generation writes a draft usage event.
 - Global LLM and PageSpeed waits stay queued and surface as waiting. Budget numbers are configuration and **OPEN DECISION** (OD-4).
@@ -258,7 +260,7 @@ Apply this to every user or provider URL before it is stored for fetch or passed
 - Follow at most 5 redirects. Validate each target the same way.
 - Return a safe `422 UNSAFE_URL` with no internal address in the message.
 - Cap response size at 2 MB per page via the Python contract. Do not pull a full body into the API process to "preview" a site.
-- Rate-limit auth, reset, and discovery routes. Exact numbers are **OPEN DECISION** (OD-22). Put the numbers in configuration and use a conservative local default that you label as unapproved.
+- Rate-limit auth, reset, and discovery routes using configurable thresholds. Numerical values and `Retry-After` policy remain **OPEN DECISION** (OD-22); do not invent or scatter thresholds.
 - Organization checks on every read and write, including exports and job status.
 - Demo reset queries are hard-scoped to the demo organization id.
 

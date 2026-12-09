@@ -42,7 +42,7 @@ apps/frontend/
   lib/fixtures/         Labeled mock data, not imported by production screens
 ```
 
-Exact folder names are not locked (ARCHITECTURE section 4, OPEN DECISION on package boundaries). Do not create a second tree that duplicates these roles.
+Keep the approved frontend role within the pnpm workspace; these internal folder names are examples, not a second package-boundary decision. Do not create a second tree that duplicates these roles.
 
 Rules:
 
@@ -165,6 +165,7 @@ Do Not Contact uses the danger treatment and disables draft generation. Whether 
 
 - Server data comes from Express. Do not keep a second source of truth for leads or scores in the browser beyond a request cache.
 - Forms may hold unsaved edits locally. USER-FLOWS marks keeping unsaved notes across sign-in as proposed. Do not block sign-out on it.
+- List endpoints use opaque cursor pagination as specified in API.md. Treat cursors as opaque, pass them back unchanged, and reset pagination when effective filters or sorting change.
 - Job progress polls `GET /jobs/{jobId}` or the lead detail. There is no approved websocket.
 - After a mutation, refetch the affected lead or update the screen from the mutation response.
 - Demo reset notices come from the API. If a reset happens during a session, show the notice and reload data.
@@ -173,9 +174,9 @@ Do Not Contact uses the danger treatment and disables draft generation. Whether 
 ## 9. API Integration
 
 - All application data goes through the Express client under `/api/v1`.
-- Send cookies on same-origin requests. Do not store the session token in `localStorage`.
-- Map the API.md error envelope to field errors and banners. Use the message catalog in USER-FLOWS section 9 when it does not conflict with a safer API message. Never display internal network details.
-- Handle the documented codes you will meet: `401` (redirect to sign in), `403` onboarding or demo restriction, `404` safe not-found, `409` duplicate or bulk confirmation or active job, `422` unsafe URL, DNC, or quota, `429`, `502` discovery down, `503` job submission or email unavailable.
+- Send cookies on same-origin requests. Do not store the session token in `localStorage`. State-changing requests must use the CSRF mechanism specified by the API; do not skip CSRF protection.
+- Map the stable API.md error codes and envelope to field errors and banners. Use the message catalog in USER-FLOWS section 9 when it does not conflict with a safer API message. Never display internal network details or depend on error message text for logic.
+- Handle the documented codes you will meet: `401` (redirect to sign in), `403` onboarding or demo restriction, `404` safe not-found, `409` duplicate, bulk confirmation, active job or idempotency conflict, `422` unsafe URL, DNC or quota, `429 RATE_LIMITED`, `502` discovery down, `503` job submission or email unavailable.
 - Discovery search results are not leads until the user imports them.
 - Bulk save shows how many analyses will start and how many remain, then sends `analysisDecision` of `confirm` or `skip`.
 - OpenStreetMap attribution text from the API must be visible on search results.

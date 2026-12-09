@@ -157,10 +157,11 @@ There is no test suite in the scaffold yet. Add tests with the feature that intr
 #### Backend tasks
 
 - Express `/api/v1` routes in API.md sections 5, 6, 7, 10, and 14 that do not need the queue: auth, profile, lead CRUD, archive, restore, delete, activities, status, Do Not Contact.
-- Password policy: at least 10 characters, no composition rules. Hash with Argon2 or bcrypt only after that **OPEN DECISION** is closed, or isolate the hasher behind one module if a temporary algorithm must be chosen for local development. Do not treat a temporary choice as the product decision.
-- Session handling follows the recommended cookie contract in ARCHITECTURE section 12 only as a recommendation. Persistence, lifetime, CSRF, and the hash algorithm are **OPEN DECISION**. Block production auth on that decision.
+- Password policy: at least 10 characters, no composition rules, Argon2id hashing.
+- Use PostgreSQL-backed opaque sessions with CSRF protection. Persist only a hash of the session token; use the approved cookie security attributes and revoke the session on logout. Session lifetime/expiry, rotation, password-reset invalidation, and exact CSRF token transport remain unspecified; do not invent session rules or omit CSRF.
+- Password-reset tokens are single-use, stored only as hashes, and expire after one hour. Invalidate other outstanding reset tokens after a successful reset.
 - Create the user, one organization, and one membership on registration. Scope every query by organization.
-- Normalize domains before duplicate checks. Exact normalization rules are **OPEN DECISION**. Do not invent public-suffix or subdomain collapsing rules.
+- Use the approved canonical domain normalizer for lead duplicates and DNC: submitted URL host, lowercase IDNA ASCII DNS name, no trailing dot or port, strip one leading `www.`, preserve other subdomains, and do not merge shared hosts or substitute a redirect host.
 - Enumeration-safe password reset. Store only a hash of the reset token. Resend delivery to arbitrary addresses is a check before coding (REQUIREMENTS section 15), not a reason to skip the endpoint.
 
 #### Python service tasks
@@ -169,10 +170,9 @@ None. Authentication and CRM do not use crawling.
 
 #### Database tasks
 
-- Initial Prisma schema for User, Organization, OrganizationMembership, UserProfile, PasswordResetToken, Lead, LeadStatusHistory, Activity, SuppressedDomain, as in DATABASE.md.
-- Session storage is **OPEN DECISION**. Do not add a session table until that decision is approved.
+- Initial Prisma schema for User, Organization, OrganizationMembership, UserProfile, PasswordResetToken, Session, Lead, LeadStatusHistory, Activity, SuppressedDomain, IdempotencyRecord, as in DATABASE.md.
 - Migrations committed. No production `db push`.
-- Unique email, unique `(organizationId, normalizedDomain)` when a domain exists, unique suppression key.
+- Unique email, one membership per user in MVP, unique session-token hash, unique idempotency key per workspace/operation, unique `(organizationId, normalizedDomain)` when a domain exists, and unique suppression key.
 - Lead create and initial `NEW` history row in one transaction. Status change and history insert in one transaction.
 - Permanent delete must not delete `SuppressedDomain`.
 
@@ -180,11 +180,11 @@ None. Authentication and CRM do not use crawling.
 
 - Frontend uses only the Express routes above.
 - CSV is `multipart/form-data`, 1 MB and 100 rows, columns `Business Name`, `Website`, `Email`.
-- Bulk confirmation (more than 10 leads) can return `409 BULK_CONFIRMATION_REQUIRED` now, even though analysis jobs do not run yet. Saving still succeeds. The idempotency mechanism is **OPEN DECISION**.
+- Bulk confirmation (more than 10 leads) can return `409 BULK_CONFIRMATION_REQUIRED` now, even though analysis jobs do not run yet. Saving still succeeds. Require durable workspace-scoped idempotency keys for retry-sensitive writes; use a distinct key if the final request body changes to include confirmation.
 
 #### Testing tasks
 
-- Auth validation, generic invalid-credentials error, reset token single-use and expiry.
+- Auth validation, generic invalid-credentials error, Argon2id password hashing, CSRF-protected session mutations, reset-token single use and one-hour expiry.
 - Tenant isolation on lead, activity, and suppression reads and writes.
 - Duplicate domain, unsafe URL rejection, CSV row reporting.
 - Status history for skip and reverse. Archive excluded from default lists.
@@ -216,7 +216,7 @@ Approved docs only. Local PostgreSQL via Docker Compose can start in this phase 
 - [ ] Archived leads are hidden and restorable. Delete asks for confirmation.
 - [ ] Do Not Contact is stored by domain and survives archive and delete.
 - [ ] No Google SSO route or button that submits to a provider.
-- [ ] OPEN DECISIONS for session, hash algorithm, and domain normalization are either closed by the owner or still marked in code comments and this plan. They are not silently "fixed."
+- [ ] Approved session, password-hash, reset-token, domain-normalization, and idempotency behavior matches the API and database contracts. Unspecified session lifetime/expiry, rotation/reset invalidation, CSRF transport, and idempotency retention remain explicit blockers; do not guess them.
 
 ---
 
@@ -567,7 +567,7 @@ F-01 does not need Python. F-08 does not need Python or an LLM. F-03 needs Pytho
 
 ### Data collection — approved path `apps/research-service`
 
-The approved directory name is `apps/research-service` (ARCHITECTURE section 4). The agent guide for this service is requested at `apps/data-collection/AGENTS.md`. That is a documentation path conflict. See OPEN DECISION below. There is one Python service, not two.
+The canonical Python service directory is `apps/research-service` (ARCHITECTURE section 4). Source code, configuration, tests, and service-specific documentation belong there. The Python service remains standalone and outside the pnpm workspace. There is one Python service, not two.
 
 - Python, FastAPI, Pydantic, Playwright.
 - Crawling, auditing, content extraction, PageSpeed call, robots.txt, resource limits.
@@ -736,9 +736,9 @@ AC-01 through AC-11 in REQUIREMENTS section 12 are the release gate. P1 items st
 
 ---
 
-## 10. OPEN DECISIONS
+## 10. Decision Register
 
-These block the piece of implementation named in the last column. They are copied from the source documents, not newly invented.
+Rows prefixed **APPROVED** record owner-approved decisions; other rows remain open and block only the work named in the last column. Residual details stated in an approved row remain unresolved and must not be guessed.
 
 | ID | Issue | Source | Blocks |
 |---|---|---|---|
@@ -747,23 +747,23 @@ These block the piece of implementation named in the last column. They are copie
 | OD-3 | Resend delivery to arbitrary recipients without a verified domain | REQUIREMENTS §15 | Calling password reset done in production |
 | OD-4 | Current Groq, Gemini, and PageSpeed free limits and token budgets | REQUIREMENTS §15, ARCHITECTURE §14 | Production budget numbers |
 | OD-5 | Peak memory of one audit on 512 MB | REQUIREMENTS §14.7 | Render page-limit setting |
-| OD-6 | Session store, lifetime, rotation, CSRF, cookie attributes | ARCHITECTURE §12, API.md §2, DATABASE §4.1 | Production auth |
-| OD-7 | Password hash: Argon2 or bcrypt. Reset-token TTL | REQUIREMENTS §15, DATABASE §4.1 | Auth implementation choice |
+| OD-6 | **APPROVED:** PostgreSQL-backed opaque sessions with CSRF protection. Session lifetime/idle-versus-absolute expiry, rotation, password-reset invalidation, and exact CSRF token transport remain unspecified | ARCHITECTURE §12, API.md §2, DATABASE §4.1 | Auth implementation; residual session details before production |
+| OD-7 | **APPROVED:** Argon2id password hashing; one-hour, single-use, hash-only reset tokens | REQUIREMENTS §2.1, DATABASE §4.1 | None for algorithm/TTL; reset email delivery check remains OD-3 |
 | OD-8 | Quota day and month: calendar or rolling, and timezone | ARCHITECTURE §14, API.md §13 | Quota enforcement correctness |
 | OD-9 | Location canonical form for same city, region, and country | SCORING-SPEC §3, DATABASE §12 | Factor B location points |
 | OD-10 | Related-industry mapping for the 5-point rule | SCORING-SPEC §3, DATABASE §12 | Factor B industry "related" points |
-| OD-11 | Domain normalization (`www`, port, subdomain, IDN, shared hosts) | DATABASE §12 | Duplicate detection and DNC |
+| OD-11 | **APPROVED:** canonical submitted-URL host; lowercase IDNA ASCII, no trailing dot/port, strip one `www.`, preserve other subdomains, do not merge shared hosts or use redirect host | DATABASE §4.2, §12 | Duplicate detection and DNC |
 | OD-12 | Python HTTP contract: paths, health path, request and response fields. `PYTHON-API.md` is absent | ARCHITECTURE §6, DATABASE §4.3 | Worker and Python integration |
 | OD-13 | Audit `verificationStatus` enum and whether "Could not check" is only an AuditCheck | DATABASE §4.3 | Audit persistence shape |
 | OD-14 | Evidence excerpt length and page retention | DATABASE §4.4 | What Python returns and what Node stores |
 | OD-15 | Job terminal state when a lead is archived or deleted; outbox between commit and enqueue; stale threshold; retry counts | ARCHITECTURE §9, DATABASE §4.7 | Job recovery edge cases |
 | OD-16 | Demo reset lock and whether quota events survive reset | DATABASE §9 | Demo correctness under concurrency |
-| OD-17 | Idempotency keys for import and job create | API.md §1 | Safe retries |
+| OD-17 | **APPROVED:** durable idempotency keys scoped by workspace and operation; bind to request fingerprint and replay original response. Key format, fingerprint canonicalization, and retention/cleanup duration remain unspecified | API.md §1, DATABASE §4.7 | Safe retries; resolve key/fingerprint rules and retention before cleanup |
 | OD-18 | Discovery `providerRef` lifetime | API.md §7 | Search-then-import |
 | OD-19 | Copy and export of an existing draft after the domain is suppressed | API.md §18, DATABASE §4.6 | Outreach UI after DNC |
-| OD-20 | One user and multiple workspaces, and workspace-creation UI | DATABASE §12 | Registration shape beyond one workspace |
-| OD-21 | Pagination cursor versus offset | API.md §4 | List API stability |
-| OD-22 | Stable error-code catalog and rate-limit numbers | API.md §3 | Client error mapping beyond the codes already named |
+| OD-20 | **APPROVED:** exactly one workspace per user in MVP; preserve organization membership for future multi-tenancy; no workspace-management UI/API | REQUIREMENTS §1.4, DATABASE §5, §12 | None for MVP cardinality |
+| OD-21 | **APPROVED:** opaque cursor pagination, query-bound cursor and stable sort with unique-ID tie-breaker. Per-route default ordering, score-null ordering, and snapshot consistency remain unspecified | API.md §4 | List API stability; resolve defaults and concurrent-change semantics before production |
+| OD-22 | **APPROVED:** stable API error codes and configurable rate limits. Numerical thresholds and retry-header policy remain unspecified; do not invent values | API.md §3, §18 | Error-code mapping ready; numerical rate-limit policy before enforcement/deployment |
 | OD-23 | PageSpeed unavailable: Playwright timings (PRD §7.2) or "Could not check" (USER-FLOWS §6.2 and REQUIREMENTS §14.7) | PRD, USER-FLOWS, REQUIREMENTS | Speed check failure behavior |
 | OD-24 | Primary CTA color: DESIGN.md `#494BD6` versus Stitch brief `#6366F1` | DESIGN.md §2.2, Stitch brief §7 | Visual implementation |
 | OD-25 | Score color thresholds: DESIGN.md 80/60 and Stitch 80/50 versus scoring bands 60/40 | DESIGN.md §2.3, Stitch brief §7, SCORING-SPEC §6 | Badge colors, not the numeric score |
@@ -771,11 +771,11 @@ These block the piece of implementation named in the last column. They are copie
 | OD-27 | Kanban: DESIGN.md groups Won/Lost in one column; Stitch brief shows six columns. Status values stay six | ARCHITECTURE §19 | Board layout only |
 | OD-28 | Motion library: DESIGN.md CSS durations versus Framer Motion in the Stitch brief | DESIGN.md §7, Stitch brief §10 | Animation implementation |
 | OD-29 | Light mode toggle is in the Stitch brief and is not a PRD or REQUIREMENTS MVP feature | Stitch brief §5 | Whether light mode is built |
-| OD-30 | Service folder name: architecture says `apps/research-service`; this plan's Python agent file was requested at `apps/data-collection/AGENTS.md` | ARCHITECTURE §4, this task | Where Python code is created |
-| OD-31 | Exact package manager, workspace tool, and internal folder names. Root manifests are empty | ARCHITECTURE §4 | Repository bootstrap |
+| OD-30 | **APPROVED:** `apps/research-service/` is the canonical Python service directory for code, configuration, tests, and service-specific documentation; Python remains outside pnpm | ARCHITECTURE §4, owner approval | None; follow canonical path |
+| OD-31 | **APPROVED:** minimal pnpm workspace for TypeScript applications/shared package; Python research service remains standalone | ARCHITECTURE §4 | Project Foundation setup (not part of this documentation task) |
 | OD-32 | Profile string canonicalization | API.md §6 | Fit matching |
 | OD-33 | Operational backup beyond Neon's short history window | DATABASE §11 | Cannot be claimed as a backup |
-| OD-34 | Whether one MVP user may own multiple organizations | DATABASE §12 | Authz helpers |
+| OD-34 | **APPROVED with OD-20:** one workspace per user in MVP; retain organization-based ownership for future multi-tenancy | DATABASE §5, §12 | None for MVP cardinality |
 
 ### Conflicts found in existing documentation
 
@@ -791,5 +791,6 @@ These block the piece of implementation named in the last column. They are copie
 10. **Navigation.** DESIGN.md lists Reports, Website Audit, and AI Outreach as primary nav. USER-FLOWS section 7 lists Dashboard, Leads, Find leads, and Settings, and marks routes as proposed.
 11. **Analytics formulas in USER-FLOWS** are marked proposed even though PRD and REQUIREMENTS already lock them. The locked formulas apply.
 12. **Shadcn/ui and Recharts** are in REQUIREMENTS section 14.1 and are not repeated in the PRD stack table. They are approved by the requirements document. Framer Motion is only in the Stitch brief (OD-28).
+13. **Confirmation-required status code.** API.md uses `409 CONFIRMATION_REQUIRED` when enabling DNC without confirmation and `400 CONFIRMATION_REQUIRED` when removing a suppressed domain without confirmation. The owner must approve a consistent status before clients assume one.
 
-No existing source file was changed to resolve these.
+These conflicts remain open and must not be resolved by implementation changes without owner approval.

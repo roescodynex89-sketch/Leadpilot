@@ -72,8 +72,11 @@ Functional requirements describe the actions and capabilities the system must pr
 - Invalid credentials must produce a clear error.
 - Authentication credentials must never be exposed to the frontend.
 - Passwords must be securely hashed.
+- Password hashes must use Argon2id. Passwords must be at least 10 characters; no composition rules are imposed.
 - Users must only access their own authorized workspace data.
 - Users must be able to reset a forgotten password through an emailed, single-use, expiring link. The response must not reveal whether the email has an account.
+- Password-reset tokens must expire after one hour, be stored only as a hash, and be invalidated atomically on use.
+- Browser authentication uses an opaque PostgreSQL-backed session and CSRF protection for state-changing requests.
 - Email verification and account deletion are P1.
 
 ### FR-02: Lead Discovery
@@ -83,6 +86,7 @@ Functional requirements describe the actions and capabilities the system must pr
 - A lead without a website must be saved and flagged "No website". It is not audited or scored until a website is added.
 - Users must be able to import leads through CSV.
 - The system must normalize website domains before duplicate detection.
+- Use one canonical host normalizer for lead duplicates and Do Not Contact; use the submitted URL host, remove a trailing dot and port, lowercase/IDNA-normalize DNS names, strip one leading `www.`, preserve other subdomains, and do not merge shared hosts.
 - Duplicate leads must be identified before saving.
 - Users must be able to review search results before importing them.
 - Lead discovery must use an approved and permitted data provider.
@@ -90,6 +94,7 @@ Functional requirements describe the actions and capabilities the system must pr
 - Saving a lead that has a website must start the analysis chain (FR-09).
 - Users must be able to edit a lead's name, website, industry, location and contact. Changing the website marks earlier results outdated and restarts the analysis chain.
 - Users must be able to archive a lead (hidden from lists, excluded from analytics, restorable) and permanently delete it after confirmation.
+- Retry-sensitive lead creation, imports, job submissions, and status/history writes must use durable workspace-scoped idempotency keys; replays must not duplicate records, jobs, or quota reservations.
 
 **Initial provider:** OpenStreetMap through the Overpass API, with Nominatim for place names. Results without a website are saved and flagged "No website". The `duckduckgo-search` library is not used in the MVP because it scrapes search results and may breach the source's terms. OpenStreetMap attribution (ODbL) must be shown.
 
@@ -321,6 +326,7 @@ LLM calls run in the Node workers (LangChain.js). The Python service only crawls
 - Secrets and API keys must be stored in environment variables or a secret manager.
 - HTTPS must be used in production.
 - Request size, rate, and resource limits must be enforced.
+- API rate limits must be configurable by route/category and return a stable `429 RATE_LIMITED` error. Numerical thresholds and retry-header policy require owner approval; do not invent them.
 
 ### 3.3 Reliability
 
@@ -328,6 +334,7 @@ LLM calls run in the Node workers (LangChain.js). The Python service only crawls
 - Retry logic must be bounded.
 - Failed checks must not be marked as passed.
 - Database operations must preserve data integrity.
+- Retry-sensitive writes must replay the original response for the same workspace/operation/key and canonical request; reusing a key with a different request must return a conflict. Idempotency does not replace job recovery.
 - Audit failures must not corrupt existing lead records.
 - Backups rely on the database host's history window (about 6 hours on Neon's free plan). This is not a long-term backup.
 
@@ -634,6 +641,7 @@ It must not bypass CAPTCHAs, authentication, or access restrictions.
 ### 7.1 MVP User Roles
 
 The MVP supports a single-user workspace experience.
+Each MVP user has exactly one workspace membership. Preserve organization-based ownership so future multi-tenancy can be added, but do not implement workspace creation, team collaboration, or membership management.
 
 | Action | Authenticated User | Unauthenticated Visitor |
 |---|---|---|
@@ -898,7 +906,10 @@ A feature is accepted only when its required behavior, validation, security, and
 - [ ] User can sign out.
 - [ ] Protected routes reject unauthenticated access.
 - [ ] Passwords are securely stored.
+- [ ] Passwords use Argon2id; reset tokens are single-use, stored only as hashes, and expire after one hour.
+- [ ] Opaque PostgreSQL sessions are used, and state-changing cookie-authenticated requests are protected against CSRF.
 - [ ] Unauthorized data access is prevented.
+- [ ] Registration creates exactly one workspace membership for the user; no workspace-management UI/API is included.
 
 ### AC-02: Lead Discovery
 
@@ -909,6 +920,7 @@ A feature is accepted only when its required behavior, validation, security, and
 - [ ] Invalid lead inputs are rejected.
 - [ ] A lead can be saved without a website and is flagged.
 - [ ] A lead can be edited, archived and deleted.
+- [ ] Same-key/same-request retries do not duplicate leads, jobs, history, or quota reservations; same-key/different-request attempts conflict.
 
 ### AC-03: Website Audit
 
@@ -1183,7 +1195,7 @@ Decided by the owner (8 and 9 December 2026):
 | Quotas | 30 analyses per month, 10 per day, 30 drafts per month; demo 5 per day; confirmation above 10 leads |
 | Audit limits | 10 pages, depth 2, 15 s per page, 3 minutes per audit, 5 redirects, 2 MB per page |
 | Concurrency | 1 audit on Render, 2 locally |
-| Password policy | At least 10 characters, hashed with argon2 or bcrypt, no composition rules |
+| Password policy | At least 10 characters, Argon2id, no composition rules; reset tokens single-use, hash-only, one-hour lifetime |
 | Data retention | Kept until the user deletes it; demo data resets daily |
 | Hosting | Vercel, Render free tier, Neon; Docker Compose for local and demos |
 | Backups and browsers | Neon history window; current Chrome, Edge, Firefox and Safari |

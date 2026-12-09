@@ -9,21 +9,23 @@
 - **Content types:** JSON request/response by default; `multipart/form-data` for CSV import; `text/plain; charset=utf-8` for draft export.
 - **Time:** RFC 3339 UTC timestamps.
 - **IDs:** opaque UUID strings (type-prefixed short forms in examples are illustrative only). Never accept an organization ID from a client as authorization.
-- **Authentication:** email/password. Recommended session transport is an opaque `HttpOnly`, `Secure`, `SameSite=Lax` cookie; see Authentication below. No OAuth/Google SSO endpoint is in MVP.
+- **Authentication:** email/password with a PostgreSQL-backed opaque session cookie and CSRF protection; see Authentication below. No OAuth/Google SSO endpoint is in MVP.
 - **Writes:** all API mutations and worker result writes are performed by Node.js through Prisma. Browser never calls Python, Redis, PostgreSQL, LLM providers, PageSpeed or OSM directly.
 - **Protected resources:** every request independently authenticates, checks onboarding where appropriate, resolves the caller's organization membership, and scopes the resource query to that organization. UI checks are not authorization.
 - **Success status:** `200` read/update, `201` created, `202` accepted/queued, `204` successful deletion with no response body.
-- **Idempotency:** duplicate domain detection is required. Job enqueue, import confirmation and status writes must not duplicate work when the client retries. Exact idempotency-key policy is **OPEN DECISION**.
+- **Idempotency:** `Idempotency-Key` is required on requests that create leads, import leads, create jobs, or append status/history effects. The client creates a new opaque key per logical operation and reuses it only for retries of the same request. Keys are durable and scoped to the authenticated workspace and operation. Same key and same canonical request replays the original status/body; same key with a different request returns `409 IDEMPOTENCY_CONFLICT`. A missing/empty key on a required operation returns `400 VALIDATION_ERROR`. See the persistence and recovery boundary in [DATABASE.md](./DATABASE.md).
 
 ### API decisions not fixed by source docs
 
-The precise public Render URL, cookie/session storage and expiration, CSRF mechanism, rate limits, cursor-vs-offset pagination, exact error-code taxonomy, import confirmation token strategy, and time-window timezone are **OPEN DECISION**. This document proposes a consistent wire contract to guide implementation; it does not override those decisions.
+The precise public Render URL, session lifetime and idle-versus-absolute expiry, CSRF token transport, rate-limit thresholds/retry policy, idempotency-record retention/key format/fingerprint canonicalization, import confirmation token strategy, per-route default list ordering, score-null ordering/snapshot consistency for cursors, and time-window timezone remain **OPEN DECISION**. This document defines the approved session, cursor-pagination, error-code, and idempotency behavior without inventing those remaining values.
 
 ## 2. Authentication and session
 
-Recommended session contract: after register/login/demo entry, Express sets a server-managed opaque session cookie with `HttpOnly`, `Secure` in production and `SameSite=Lax`; browser calls use credentials through Vercel's `/api` rewrite. State-changing cookie-authenticated requests require the selected CSRF defense. Logout invalidates the server session and clears the cookie. Passwords are at least 10 characters and hashed using Argon2 or bcrypt (algorithm is open).
+After register/login/demo entry, Express sets a server-managed opaque session cookie backed by a PostgreSQL session row. Store only a cryptographic hash of the session token. Set the cookie `HttpOnly`, `Secure` in production, and `SameSite=Lax`; browser calls use credentials through Vercel's `/api` rewrite. Every state-changing cookie-authenticated request requires CSRF protection. Logout revokes the server session and clears the cookie. Passwords are at least 10 characters and hashed with Argon2id.
 
-**OPEN DECISION:** session persistence, expiration/rotation, CSRF implementation, exact cookie name/attributes in local development, and password hashing algorithm must be approved before implementation.
+Reset tokens are single-use, stored only as a hash, and expire one hour after issuance. Successful reset invalidates other outstanding reset tokens for the account.
+
+**OPEN DECISION:** session lifetime and idle-versus-absolute expiry, rotation, password-reset invalidation, CSRF token transport/protocol, and exact cookie name/local-development attributes. Do not invent session rules or omit CSRF protection while these details are being resolved.
 
 All authenticated endpoints below require a valid session unless marked **Public**. For application-data endpoints, onboarding must also be complete; `/me/profile` remains available to complete onboarding. Demo account email/password changes are forbidden.
 
@@ -62,10 +64,11 @@ Proposed consistent error shape:
 | `500` | Unexpected server failure |
 | `502` / `503` | Required dependency unavailable or job submission could not be accepted |
 
-Error codes referenced below are stable API codes proposed for the MVP. Exact rate limits and `Retry-After` policy are **OPEN DECISION**.
+Error codes referenced below are the stable MVP API codes. Use the same code for the same failure across routes; do not parse human-readable messages in clients. A changed payload under an existing idempotency key returns `409 IDEMPOTENCY_CONFLICT`. Record a response only with the corresponding committed operation effects; a failed enqueue must not be stored as successful acceptance. Rate-limit thresholds are configurable by route/category and must not be hard-coded in handlers. Their numerical values and `Retry-After` policy remain **OPEN DECISION**; a rate-limited response uses `429 RATE_LIMITED`.
 
 ## 4. Validation, pagination, filtering and sorting
 
+- Every paginated list endpoint uses opaque cursor pagination, defines a deterministic default order, and appends the unique row ID as the final tie-breaker. Bind the cursor to the effective filters/order and the authenticated organization; reject malformed or query-mismatched cursors with `400 INVALID_QUERY`.
 - Reject unknown/invalid enum values and malformed UUIDs.
 - Trim required user-entered strings; reject empty business names/notes. Apply configured field lengths.
 - Website URLs accept only HTTP/HTTPS and must pass DNS/IP, redirect and SSRF validation before any request.
@@ -74,7 +77,7 @@ Error codes referenced below are stable API codes proposed for the MVP. Exact ra
 - CSV: `.csv`/text CSV only, maximum 1 MB and 100 rows; headers are case-insensitive with extra spaces ignored; required `Business Name`; optional `Website` and `Email`; other columns ignored. Validate each row, normalize domains, report invalid/duplicate rows, and do not silently import malformed rows.
 - Audit limits are server configuration: 10 pages, depth 2, 15 seconds/page, 3 minutes total, 2 MB/page and 5 redirects. Worker concurrency: one hosted audit on Render, two locally, configurable.
 - Lead list query supports `limit` (default 25, max 100), `cursor`, `status`, `q`, `industry`, `location`, `hasWebsite`, `analysisStatus`, `minScore`, `includeArchived`, and `sort` (`createdAt`, `updatedAt`, `name`, `score`) with `order` (`asc`, `desc`). Filtering/sorting remains organization-scoped.
-- Cursor format is opaque and must not expose internal tenant data. Cursor-vs-offset selection is **OPEN DECISION**; this contract uses cursor-shaped examples.
+- The cursor must not expose internal tenant data. Use deterministic ordering by the requested sort value followed by the unique row ID in the same direction as a tie-breaker. Every page query remains organization-scoped. Null ordering for score-sorted results and snapshot consistency while rows change remain unspecified.
 - Lead search results are external candidate data, not saved leads, until the user imports selected results.
 
 ## 5. Authentication endpoints
@@ -97,7 +100,7 @@ Response `201`:
   "next": "/onboarding"
 }
 ```
-Sets the recommended session cookie.
+Sets the approved PostgreSQL-backed opaque session cookie.
 
 Errors: `400 VALIDATION_ERROR`, `409 EMAIL_ALREADY_REGISTERED`, `429 RATE_LIMITED`, `500 INTERNAL_ERROR`.
 
@@ -176,6 +179,8 @@ Response `200`:
 ```json
 { "message": "Password updated. Please sign in." }
 ```
+
+The reset token is consumed atomically and cannot be reused. Whether existing authenticated sessions are invalidated by a password reset remains an **OPEN DECISION**.
 
 Errors: `400 VALIDATION_ERROR`, `422 RESET_TOKEN_INVALID_OR_EXPIRED`, `429 RATE_LIMITED`.
 
@@ -416,6 +421,8 @@ Errors: `400 VALIDATION_ERROR`, `401 UNAUTHENTICATED`, `403 ONBOARDING_REQUIRED`
 
 Save selected search results. Deduplicate normalized domains, save no-website leads, and apply normal bulk confirmation/quota rules.
 
+Require `Idempotency-Key`. If the request body changes to add `analysisDecision=confirm` or `skip`, use a distinct key for that final request; retries of an unchanged final request reuse its key.
+
 Request:
 ```json
 { "providerRefs": ["opaque-short-lived-reference"], "analysisDecision": "confirm" }
@@ -437,7 +444,7 @@ Errors: `400 VALIDATION_ERROR`, `401 UNAUTHENTICATED`, `409 BULK_CONFIRMATION_RE
 
 ### `POST /leads/import` — Authenticated, onboarding complete
 
-Import CSV. One request validates rows and, if required, returns a no-write confirmation response; repeat the same content with `analysisDecision=confirm` or `skip`. A declined analysis still saves valid leads as Not analyzed. Invalid/duplicate rows are reported. Import idempotency for retries is **OPEN DECISION**.
+Import CSV. One request validates rows and, if required, returns a no-write confirmation response; repeat the content with `analysisDecision=confirm` or `skip`. A declined analysis still saves valid leads as Not analyzed. Invalid/duplicate rows are reported. Use a distinct idempotency key for the final request when its body changes to include the confirmation decision; retries of that final request reuse its key. A same-key retry of an unchanged confirmation-required request replays the no-write response. The precise confirmation token strategy remains **OPEN DECISION**.
 
 Request: `multipart/form-data`
 ```text
@@ -943,7 +950,7 @@ Response `200`:
   "notice": "Demo data resets every 24 hours."
 }
 ```
-Sets the recommended session cookie.
+Sets the approved PostgreSQL-backed opaque session cookie.
 
 Errors: `429 DEMO_QUOTA_EXCEEDED` only for live analysis, not browsing; `503 DEMO_RESET_FAILED`.
 
@@ -980,16 +987,17 @@ Do not implement endpoints for automated/bulk email sending, inbox sync/reply de
 
 ## 18. Open decisions and conflicts
 
-1. **OPEN DECISION — Session security:** persistence, cookie lifetime/rotation, CSRF strategy, hash algorithm and reset-token expiry.
-2. **OPEN DECISION — Pagination:** cursor vs offset and exact stable-sort tie breakers.
-3. **OPEN DECISION — CSV bulk confirmation:** exact import retry/idempotency mechanism and how a repeated upload is recognized.
+1. **OPEN DECISION — Session details:** session lifetime and idle-versus-absolute expiry; rotation; password-reset invalidation; CSRF token transport/protocol; exact cookie name and local-development attributes. PostgreSQL opaque sessions, CSRF protection, Argon2id, and one-hour single-use reset tokens are approved.
+2. **APPROVED — Pagination:** opaque cursor-based pagination, bound to sort/filter query and ordered by requested sort value plus unique ID tie-breaker.
+3. **OPEN DECISION — CSV bulk confirmation:** exact confirmation-token strategy. Idempotency keys protect retries; a final request whose body changes to include confirmation uses a distinct key.
 4. **OPEN DECISION — Quotas:** calendar/rolling periods and timezone; global budget reset window and thresholds.
 5. **OPEN DECISION / conflict — Historical DNC drafts:** requirements block generation, while DESIGN.md and Stitch say to block copying too; approve whether an existing draft can still be exported/copied after suppression is added.
 6. **OPEN DECISION — Analysis job deletion:** behavior when a lead is archived/deleted while work is running.
 7. **OPEN DECISION — API host and CORS:** exact deployed API origin; Render private networking is unverified.
-8. **OPEN DECISION — Error policy:** exact stable error catalog, request rate limits and retry headers.
+8. **OPEN DECISION — Rate-limit policy:** thresholds by route/category and `Retry-After` behavior. Stable API error codes are approved and codes used in this contract are normative.
 9. **Conflict — Google SSO:** visible in the Stitch login screen but not in email/password MVP requirements; no route is included.
 10. **Conflict — Mockup-only controls/data:** adjustable scoring weights, tone/language, PDF, screenshot and advanced analytics controls are not MVP endpoints. Mockup figures such as 142 leads and 250 audit/200 draft limits are illustrative, not the approved 30 monthly analyses, 10 daily analyses and 30 monthly drafts.
+11. **OPEN DECISION / contract conflict — Confirmation status:** `CONFIRMATION_REQUIRED` is documented as `409` for enabling DNC but `400` for removing a suppressed domain without confirmation. Do not normalize these statuses without owner approval.
 
 ## 19. Source references
 

@@ -23,7 +23,7 @@ Search / manual entry / CSV
 - **Approved stack:** Next.js, TypeScript and Tailwind CSS; Express.js and TypeScript; PostgreSQL and Prisma; Redis and BullMQ; Python, FastAPI and Playwright; LangChain.js; Groq primary LLM and Google Gemini fallback; Vercel, Neon, Render and Docker Compose.
 - **Approved ownership:** Express/Node and Prisma own application database writes. The Python service only crawls, audits and extracts content. Node workers call Python and make all LLM calls. The browser only communicates with Express.
 - **Approved workload constraints:** one audit at a time on Render and two locally; up to 10 pages, depth 2, 15 seconds per page, 3 minutes total, 2 MB per page, and 5 redirects. These are configurable; they are not permission to exceed provider or security limits.
-- **Missing decisions:** hosted Redis choice/limits, Render private networking, email-reset delivery feasibility, current LLM free limits, the deployed audit's peak memory, session implementation and expiration, time-zone/window semantics for quotas, and canonical location matching.
+- **Missing decisions:** hosted Redis choice/limits, Render private networking, email-reset delivery feasibility, current LLM free limits, the deployed audit's peak memory, session lifetime/expiry semantics and CSRF token transport, time-zone/window semantics for quotas, and canonical location matching.
 - **Source conflict:** the Stitch/login mockup and the UI design mention “Continue with Google”; MVP requirements specify email/password and no SSO. Google sign-in and the mockup's “Remember me” control are therefore excluded. UI mockups also depict adjustable scoring weights, richer outreach options, PDF reporting, and sample usage figures such as 250 audits/200 drafts; they are illustrative and do not replace the approved 30 monthly analyses, 10 daily analyses and 30 monthly drafts.
 
 ## 2. Architecture goals and constraints
@@ -113,7 +113,7 @@ scripts/             Repeatable seed and local-development scripts
 docker-compose.yml   Local frontend, API+worker, research service, Redis and PostgreSQL
 ```
 
-The exact package boundaries and build scripts remain **OPEN DECISION** until implementation and non-empty manifests exist. No additional service or dependency is implied by this diagram.
+Use a minimal pnpm workspace for the TypeScript applications and shared TypeScript package only. The Python `apps/research-service` remains standalone and is not a pnpm workspace member. Keep the existing target directories; do not introduce a monorepo framework or additional package boundaries. Workspace manifests and runtime configuration are part of Project Foundation, not this documentation update.
 
 ## 5. Frontend architecture
 
@@ -153,7 +153,7 @@ Python returns structured results to the Node worker and has no application data
 
 ## 7. Database ownership and responsibilities
 
-PostgreSQL on Neon stores users, the MVP workspace/organization boundary, profile, leads, status history, audits/checks/findings, research/evidence, scores, drafts, activities, durable job state, DNC domain suppressions, and usage events. Prisma models and migrations are owned by the backend.
+PostgreSQL on Neon stores users, the MVP workspace/organization boundary, profile, opaque sessions, leads, status history, audits/checks/findings, research/evidence, scores, drafts, activities, durable job state, request idempotency records, DNC domain suppressions, and usage events. Prisma models and migrations are owned by the backend.
 
 All writes—including writes initiated by background jobs—go through Node.js Prisma code. Python's response is untrusted input and is validated before any result is persisted. See [DATABASE.md](./DATABASE.md) for the proposed relational design and open data-shape decisions.
 
@@ -236,13 +236,17 @@ Outreach generation is a separate user action. The Node worker receives only app
 
 ## 12. Authentication and authorization
 
-Approved authentication is email/password with secure password hashing, sign-in/out, and a single-use expiring emailed password-reset link. Password minimum is 10 characters; no composition rules. Argon2 or bcrypt is allowed by the requirements; the choice is not yet fixed.
+Approved authentication is email/password with Argon2id password hashing, sign-in/out, and a single-use emailed password-reset link that expires after one hour. Password minimum is 10 characters; no composition rules.
 
-Every protected endpoint authenticates the caller and scopes tenant data through the caller's organization membership. The MVP has one user in a workspace; organization/membership references are retained for future expansion, not team collaboration. No admin/team roles are part of MVP.
+Every protected endpoint authenticates the caller and scopes tenant data through the caller's organization membership. Each MVP user has exactly one workspace/membership. Keep organization/membership references so a future approved change can support multiple workspaces; do not add workspace management or team collaboration to MVP.
 
-**OPEN DECISION:** session mechanism, persistence, lifetime, rotation, CSRF strategy and password-hash algorithm are not fixed. Recommended contract: opaque server-managed session in an `HttpOnly`, `Secure`, `SameSite=Lax` cookie, proxied through Vercel, with CSRF protection for state-changing requests. Finalize and test this before implementation. The API contract documents this recommendation without treating it as a locked product decision.
+Use opaque server-managed sessions persisted in PostgreSQL. Store only a cryptographic hash of each session token; set the browser cookie `HttpOnly`, `Secure` in production, and `SameSite=Lax`; revoke the server-side session on logout. Require CSRF protection on every state-changing cookie-authenticated request. The approved decision does not specify session lifetime, idle-versus-absolute expiry, rotation, password-reset invalidation, or exact CSRF token transport; keep those details configurable/open and do not invent values.
 
-Password-reset responses are enumeration-safe. Reset secrets are single-use, expire, and are never logged or stored in plaintext. Demo credentials cannot be changed.
+Password-reset responses are enumeration-safe. Reset secrets are cryptographically random, single-use, expire after one hour, and are stored only as a hash. Invalidate other outstanding reset tokens after a successful reset. Demo credentials cannot be changed.
+
+Lead-domain duplicate detection and DNC use the same canonical host: parse the submitted URL, lowercase and IDNA-normalize DNS names, remove a trailing dot and port, strip one leading `www.`, preserve other subdomains, and never collapse shared hosts or replace the submitted host with a redirect destination.
+
+Idempotency keys are durable and scoped by workspace and operation. Persist the request fingerprint and original response atomically with the operation's database effects. Same-key/same-request retries replay the original response; same-key/different-request attempts conflict. Idempotency does not replace durable job state, enqueue reconciliation, or stale-job recovery.
 
 ## 13. Security architecture
 
@@ -266,7 +270,7 @@ Website text is untrusted evidence, never system/developer instructions. Keep it
 
 ## 14. Error handling, retries and quotas
 
-Synchronous API validation/auth/conflict/provider errors use a consistent documented error envelope (see [API.md](./API.md)). Unexpected failures are logged with a correlation ID and safe response; never return success-shaped data or silently downgrade failed checks.
+Synchronous API validation/auth/conflict/provider errors use the stable codes and consistent error envelope documented in [API.md](./API.md). API rate-limit thresholds are configurable by route/category; numerical values and retry-header policy remain unspecified and must not be invented. Unexpected failures are logged with a correlation ID and safe response; never return success-shaped data or silently downgrade failed checks.
 
 Jobs use bounded attempts, exponential/backoff waiting within configured limits, explicit terminal errors and idempotent writes. Provider rate limits/capacity waits are distinct from permanent failures. If Redis enqueue fails, API reports submission failure and leaves no misleading queued response. If LLM fails, existing lead/audit data remain intact.
 
@@ -302,8 +306,9 @@ Use environment variables/secret manager for:
 - Public API URL, frontend origin, and FastAPI base URL plus shared service secret.
 - Groq/Gemini credentials, model identifiers, provider fallback order and token budgets.
 - PageSpeed API key and global daily request budget.
-- Resend credentials and reset-link origin/expiry settings.
-- Session secret/settings, password-reset hashing/expiry, cookie security, and allowed origins.
+- Resend credentials and reset-link origin. Reset-token lifetime is fixed at one hour.
+- Session settings, including the owner-approved lifetime once set, cookie security, and allowed origins. Do not select an unapproved session duration.
+- Per-route/category API rate-limit thresholds; the values remain an owner decision and must not be hard-coded.
 - Per-user quotas (30 monthly/10 daily analyses, 30 monthly drafts; demo 5 daily analyses).
 - Audit limits (10 pages, depth 2, 15 seconds/page, 3 minutes total, 2 MB/page, 5 redirects), audit concurrency (1 Render/2 local), and domain rate limits.
 - CSV limits (1 MB/100 rows), request size/rate limits, retry policy and job stale threshold.
@@ -320,14 +325,17 @@ Never log passwords, reset tokens, cookies, secrets, raw full page content, or s
 
 No application test suite exists in the scaffold yet. The implementation must add tests for the high-risk required behavior:
 
-- URL normalization, DNS/IP checks, redirect revalidation, DNS rebinding, robots and size/time/page/depth limits.
+- Canonical domain normalization (IDNA, trailing dot, port, one `www.`, preserved subdomains), URL/DNS/IP checks, redirect revalidation, DNS rebinding, robots and size/time/page/depth limits.
 - Prompt injection isolation, schema validation and citation-to-captured-evidence checks.
 - Every v1 scoring rule, speed alternatives, incomplete cases, the 94-point worked example, and the 100-point maximum.
 - CRM history counting for skipped/reversed stages, current Won/Lost, Lost without reply, archive/delete exclusion, and zero denominators.
 - Tenant isolation across reads, writes, nested resources, analytics, jobs and DNC.
+- One-workspace-per-user enforcement; opaque session persistence, CSRF rejection, Argon2id hashing, reset-token one-hour expiry/single-use, and auth enumeration safety.
+- Opaque cursor pagination ordering, query binding, invalid-cursor errors, and tenant scoping.
+- Idempotency replay for the same key/request, conflict for a different request, workspace/operation scope, and no duplicate quota reservation; keep job recovery tests separate.
 - Quota boundaries, bulk confirmation/decline, shared demo quota and reset isolation.
 - Analysis ordering, partial/failed audit behavior, retry/idempotency, stale job recovery and lead deletion/archive races.
-- Auth/reset enumeration safety, expiry and single-use behavior; API request validation and stable error shapes.
+- API request validation and stable error shapes/codes; configurable rate limits and `429 RATE_LIMITED` behavior without embedding unapproved thresholds in tests.
 - Python service contract tests and Node-to-Python authentication/timeout behavior.
 
 Use unit tests for pure rules, integration tests against PostgreSQL/Redis-compatible local services for persistence/queue behavior, and CI to run the required suite. Test only configured limits; avoid live provider calls in deterministic tests.
@@ -339,7 +347,7 @@ Use unit tests for pure rules, integration tests against PostgreSQL/Redis-compat
 3. **OPEN DECISION — Reset email:** verify Resend can deliver reset links to arbitrary account addresses on the free tier; otherwise reset-email behavior/hosting cannot be declared ready.
 4. **OPEN DECISION — LLM/PageSpeed quotas:** check current free limits, token budget and fallback behavior; make them configurable.
 5. **OPEN DECISION — Playwright memory:** measure a representative audit under Render's 512 MB service cap and roughly 400 MB target; reduce configured pages if required.
-6. **OPEN DECISION — Auth details:** cookie/session storage, expiry, CSRF, password hash and operational reset-link lifetime.
+6. **OPEN DECISION — Session details:** session lifetime and idle-versus-absolute expiry; exact CSRF token transport/protocol and local-development cookie attributes. PostgreSQL opaque sessions, CSRF protection, Argon2id, and one-hour single-use reset tokens are approved.
 7. **OPEN DECISION — Quota periods:** calendar vs rolling windows and timezone.
 8. **OPEN DECISION — Location fit:** canonical city/region/country shape and “related industry” mapping needed to implement the exact scoring specification reproducibly.
 9. **OPEN DECISION — Job/result behavior on archive/delete:** stale job terminal state and safe cleanup semantics, while guaranteeing no in-flight result is attached after lead deletion.

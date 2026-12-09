@@ -27,9 +27,10 @@
 
 ```mermaid
 erDiagram
-    USER ||--o{ ORGANIZATION_MEMBERSHIP : belongs
+    USER ||--|| ORGANIZATION_MEMBERSHIP : belongs
     ORGANIZATION ||--o{ ORGANIZATION_MEMBERSHIP : has
     USER ||--o| USER_PROFILE : configures
+    USER ||--o{ SESSION : authenticates
     ORGANIZATION ||--o{ LEAD : owns
     USER ||--o{ LEAD_STATUS_HISTORY : changes
     LEAD ||--o{ LEAD_STATUS_HISTORY : records
@@ -46,6 +47,8 @@ erDiagram
     LEAD ||--o{ ACTIVITY : has
     USER ||--o{ ACTIVITY : records
     ORGANIZATION ||--o{ JOB : owns
+    ORGANIZATION ||--o{ IDEMPOTENCY_RECORD : scopes
+    USER ||--o{ IDEMPOTENCY_RECORD : submits
     USER ||--o{ JOB : requests
     LEAD o|--o{ JOB : concerns
     JOB o|--o{ AUDIT : produces
@@ -96,7 +99,7 @@ Authentication flags such as verified-email state are not included because email
 | `userId` | UUID | FK to User |
 | `createdAt` | DateTime | Required |
 
-Composite primary key `(organizationId, userId)`; unique `(userId, organizationId)` is inherent. MVP registration creates one workspace and its single membership. No role column is included because team roles are out of MVP scope.
+Composite primary key `(organizationId, userId)`; unique `(userId, organizationId)` is inherent. MVP registration creates one workspace and its single membership. Enforce one membership per user in MVP with a unique constraint on `userId`. Preserve the membership relation so a future approved schema change can allow multiple workspaces; do not add workspace-management UI or API. No role column is included because team roles are out of MVP scope.
 
 #### `UserProfile`
 
@@ -121,7 +124,25 @@ The list representation matches onboarding input. City/region/country normalizat
 | `usedAt` | DateTime? | Null until consumed; single-use enforcement |
 | `createdAt` | DateTime | Required |
 
-This model supports the approved single-use, expiring password-reset link. Reset-token TTL is **OPEN DECISION**. Session persistence is intentionally not modelled until the session mechanism is decided.
+Reset tokens expire one hour after creation, are generated from cryptographically secure randomness, and are stored only as a hash. Consumption must be atomic and single-use. A successful password reset invalidates all other unused reset tokens for that user.
+
+#### `Session`
+
+| Field | Type | Constraints / purpose |
+|---|---|---|
+| `id` | UUID | Primary key |
+| `userId` | UUID | Required FK to User |
+| `sessionTokenHash` | String | Required, unique; only the hash of the opaque session token is stored |
+| `createdAt` | DateTime | Required |
+| `lastSeenAt` | DateTime | Required |
+| `expiresAt` | DateTime | Required; a session at or past this time is invalid |
+| `revokedAt` | DateTime? | Set on logout or other explicitly approved session invalidation |
+
+Sessions are persisted in PostgreSQL and refer to a User, not directly to an Organization. Resolve the user's one MVP membership for each protected request; do not accept an organization ID from the client. Never store or log the opaque token in plaintext.
+
+CSRF protection is required, but the approved decision does not specify token transport or protocol. This Session model defines the opaque session only; do not assume a CSRF persistence shape until that detail is approved.
+
+The approved session lifetime, idle-versus-absolute expiry behavior, rotation policy, and whether password reset invalidates existing sessions were not specified. Keep expiry configurable and do not invent a duration or silently choose those semantics.
 
 ### 4.2 Lead and CRM
 
@@ -143,7 +164,17 @@ This model supports the approved single-use, expiring password-reset link. Reset
 | `archivedAt` | DateTime? | Null means active; archived leads excluded from normal lists and analytics |
 | `createdAt`, `updatedAt` | DateTime | Required |
 
-`normalizedDomain` is unique per organization when non-null, including archived leads. PostgreSQL permits multiple nulls in the ordinary composite unique constraint. Exact normalization of `www`, ports, subdomains, public suffixes, redirects and shared hosting is **OPEN DECISION**; a domain must not be collapsed in a way that merges distinct businesses without an approved rule.
+`normalizedDomain` is unique per organization when non-null, including archived leads. PostgreSQL permits multiple nulls in the ordinary composite unique constraint.
+
+Use one canonical host normalizer for lead duplicate detection and `SuppressedDomain`:
+
+1. Parse the submitted website URL and use its host; do not replace it with a redirect destination.
+2. Convert DNS names to lowercase IDNA ASCII and remove a trailing dot.
+3. Remove the port from the canonical domain key.
+4. Strip exactly one leading `www.` label.
+5. Preserve every other subdomain. Do not collapse to a public suffix/registrable domain or merge shared-hosting tenants.
+
+Apply the same normalized value for lead create/update/import, DNC enable/disable, duplicate checks, and DNC lookups. The canonical key excludes scheme, path, query, and fragment.
 
 Contact-form evidence is retained with the relevant audit/research evidence, not treated as an invented editable lead contact field. The `businessEmail` field may originate in the CSV Email column, approved source, or public business website.
 
@@ -186,7 +217,7 @@ Communication subtypes/channels are not specified and are not added as fixed enu
 | `createdByUserId` | UUID | Required FK to User |
 | `createdAt` | DateTime | Required |
 
-Unique `(organizationId, normalizedDomain)`. This is the canonical Do Not Contact record; do not rely only on a boolean on Lead. Every draft-generation operation checks it using the lead's current normalized domain. Archiving, permanently deleting and re-importing a lead never deletes or bypasses this row. Removal is an explicit user action after confirmation. Domain-normalization behavior must match the lead uniqueness rule.
+Unique `(organizationId, normalizedDomain)`. This is the canonical Do Not Contact record; do not rely only on a boolean on Lead. Every draft-generation operation checks it using the lead's current normalized domain. Archiving, permanently deleting and re-importing a lead never deletes or bypasses this row. Removal is an explicit user action after confirmation. Domain normalization must use the canonical host rule above.
 
 ### 4.3 Website audits and findings
 
@@ -366,6 +397,26 @@ The job row survives API/worker restarts and Redis loss. Stale queued/running jo
 
 **OPEN DECISION:** exact state when a lead is archived/deleted during processing, queue outbox/reconciliation mechanism, stale threshold, and retry-attempt policy.
 
+#### `IdempotencyRecord`
+
+| Field | Type | Constraints / purpose |
+|---|---|---|
+| `id` | UUID | Primary key |
+| `organizationId` | UUID | Required FK to Organization |
+| `userId` | UUID | Required FK to the submitting User |
+| `operation` | String | Required stable operation identifier |
+| `key` | String | Required client-provided idempotency key |
+| `requestFingerprint` | String | Required digest of the canonical request payload |
+| `responseStatus` | Int | Required original HTTP status |
+| `responseBody` | Json | Required replayable response body; never contains credentials or secrets |
+| `createdAt` | DateTime | Required |
+
+Unique `(organizationId, operation, key)`. Keys are scoped to the authenticated workspace and operation. A retry with the same key and fingerprint replays the original status and response without repeating writes or quota reservations. Reusing the key with a different fingerprint returns `409 IDEMPOTENCY_CONFLICT`. Persist the record atomically with the operation's database effects.
+
+The unique constraint is the concurrency guard: concurrent submissions with the same key must result in one set of database effects, with the losing request reading and replaying the committed record. Do not execute the business operation again after a uniqueness conflict.
+
+Idempotency protects request retries only. It does not replace PostgreSQL job state, an outbox, Redis enqueue reconciliation, or stale-job recovery. Record-retention duration and cleanup policy remain unspecified; do not add expiry or cleanup until approved.
+
 ### 4.8 Usage quota tracking
 
 #### `UsageEvent`
@@ -407,13 +458,15 @@ API enum spellings are lower-case as documented in [API.md](./API.md); Prisma en
 ## 5. Primary keys, foreign keys and cardinality
 
 - User → UserProfile: one-to-zero/one until onboarding is complete; exactly one complete profile is required before protected application use.
-- User ↔ Organization: many-to-many through OrganizationMembership in the future schema; MVP creates one membership per user/workspace.
+- User → Session: one-to-many; sessions are revocable and expire.
+- User → Organization: exactly one OrganizationMembership in MVP. Preserve the relation so future approved multi-tenancy can allow multiple memberships.
 - Organization → all tenant-owned records: one-to-many. Every API query filters by an authorized organization ID.
 - Organization → Lead: one-to-many; Lead → status history, audits, research summaries, scores, drafts and activities: one-to-many.
 - Audit → checks/findings and ResearchSummary → claims → evidence: one-to-many.
 - Lead → SuppressedDomain is a lookup by `(organizationId, normalizedDomain)`, not an ownership cascade. Multiple leads can resolve to the same suppression key.
 - Organization/User/Lead/Job → UsageEvent: optional attribution as shown; usage rows are never used as a substitute for lead/job ownership.
 - User → PasswordResetToken: one-to-many; consumed/expired tokens are not reusable.
+- Organization/User → IdempotencyRecord: records are workspace-scoped and attributable to the submitting user.
 
 Use explicit `onDelete` behavior per relation. Organization deletion/account deletion is P1 and not specified. Permanent lead deletion must remove lead-dependent results/history and invalidate in-flight output, but it must not delete the organization-level SuppressedDomain. The policy for retaining terminal Job rows after a lead deletion is **OPEN DECISION**.
 
@@ -423,11 +476,14 @@ Use explicit `onDelete` behavior per relation. Organization deletion/account del
 
 - `User.email` unique after canonical lowercase normalization.
 - `OrganizationMembership(organizationId, userId)` composite primary key.
+- `OrganizationMembership.userId` unique in MVP.
 - `UserProfile.userId` primary key/unique.
 - `PasswordResetToken.tokenHash` unique.
+- `Session.sessionTokenHash` unique.
 - `Lead(organizationId, normalizedDomain)` unique when domain is present; archived leads remain in duplicate detection.
 - `SuppressedDomain(organizationId, normalizedDomain)` unique.
-- `Job.bullJobId` unique when present if used as idempotency key.
+- `Job.bullJobId` unique when present for BullMQ job identity/correlation.
+- `IdempotencyRecord(organizationId, operation, key)` unique.
 
 ### Recommended indexes
 
@@ -443,6 +499,8 @@ Use explicit `onDelete` behavior per relation. Organization deletion/account del
 - `Job(organizationId, status, createdAt)` and `Job(status, updatedAt)` for polling/recovery.
 - `UsageEvent(organizationId, userId, kind, occurredAt)` and `(kind, provider, occurredAt)` for quota/global-budget windows.
 - `PasswordResetToken(userId, expiresAt)` for reset-token validation/cleanup.
+- `Session(userId, expiresAt)` for session lookup and expiry.
+- `IdempotencyRecord(organizationId, operation, key)` for retry lookup.
 
 Avoid adding an index without checking query plans/usage; no index should substitute for an organization authorization predicate.
 
@@ -456,7 +514,7 @@ The MVP workspace has one user. Future organization memberships/team roles are a
 
 ### Authentication
 
-User email, password hash, workspace membership, profile completeness and reset tokens support email/password signup, login and password reset. Session table/strategy is an **OPEN DECISION**. Google OAuth/SSO is excluded.
+User email, password hash, workspace membership, profile completeness, PostgreSQL-backed opaque sessions, and reset tokens support email/password signup, login, and password reset. Session lifetime, idle-versus-absolute expiry, rotation, password-reset invalidation, and CSRF token transport remain an **OPEN DECISION**. Google OAuth/SSO is excluded.
 
 ### Lead and CRM
 
@@ -485,6 +543,10 @@ Original generated text and current edited text remain separately persisted. Evi
 ### Job persistence
 
 PostgreSQL Job persists queue lifecycle and recovery details. It supports queued/running/terminal status, step/progress when available, bounded retries and association with a lead. It is not a complete BullMQ payload store.
+
+### Request idempotency
+
+IdempotencyRecord stores a workspace-scoped request key, fingerprint, and original response for safe retries. It does not recover work after a process crash or replace durable Job state.
 
 ### Usage quotas
 
@@ -526,17 +588,18 @@ UsageEvent supports per-user daily/monthly analysis and draft counts and global 
 
 ## 12. Open decisions and assumptions requiring approval
 
-1. **OPEN DECISION — Domain normalization:** exact registrable-domain, subdomain, IDN, port, `www`, redirect, and shared-host rules for deduplication and suppression.
+1. **APPROVED — Domain normalization:** use the canonical host from the submitted URL; lowercase IDNA ASCII DNS name, no trailing dot or port, strip one leading `www.`, preserve other subdomains, and do not merge shared hosts. Apply to lead uniqueness and DNC.
 2. **OPEN DECISION — Location shape:** how target location labels and lead locations map to same city/region/country scoring.
 3. **OPEN DECISION — Related industry:** approved taxonomy/mapping for the 5-point related-industry rule.
-4. **OPEN DECISION — Auth:** session store/shape, expiry, CSRF, password hash (Argon2 or bcrypt), reset-link expiry and cleanup.
+4. **OPEN DECISION — Session details:** lifetime, idle-versus-absolute expiry, rotation, password-reset invalidation, and CSRF token transport. PostgreSQL opaque sessions and CSRF protection, Argon2id, and one-hour single-use reset tokens are approved.
 5. **OPEN DECISION — Audit payload:** exact typed measurements/check outcomes versus bounded JSON details; verification-state enum.
 6. **OPEN DECISION — Evidence retention:** captured content/excerpt length and source-page data retention.
 7. **OPEN DECISION — Quotas:** calendar or rolling daily/monthly windows and timezone; global budget reset timezone.
 8. **OPEN DECISION — Job deletion/archive race:** terminal job state and whether orphan job metadata survives permanent lead deletion.
 9. **OPEN DECISION — Demo reset locking:** exact durable lock, reset marker and shared quota event behavior.
-10. **OPEN DECISION — Tenant cardinality:** if one user may own multiple workspaces in MVP; sources imply one workspace but do not define workspace creation UI.
+10. **APPROVED — Tenant cardinality:** one workspace/membership per user in MVP; preserve organization membership for future multi-tenancy. No workspace-management UI/API in MVP.
 11. **OPEN DECISION — Existing draft under DNC:** requirements prohibit generation; DESIGN.md and Stitch say to block copying too. Approve whether copy/export of an already-created draft is blocked after suppression is added.
+12. **OPEN DECISION — Idempotency retention:** retention duration and cleanup policy for completed request keys and replayable responses.
 
 ## 13. Source references
 

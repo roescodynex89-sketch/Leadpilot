@@ -1,8 +1,8 @@
-# LeadPilot Data Collection — Agent Instructions
+# LeadPilot Research Service — Agent Instructions
 
 Read [AGENTS.md](../../AGENTS.md) first. Then read this file, [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md) sections 6 and 13, and [docs/REQUIREMENTS.md](../../docs/REQUIREMENTS.md) sections 6.3, 14.6, and 14.7.
 
-This file is the agent guide for the Python research service. The approved code location is `apps/research-service` (ARCHITECTURE section 4). This guide lives at `apps/data-collection/AGENTS.md` because that path was requested for the Python agent. **OPEN DECISION (OD-30):** do not create a second service under `apps/data-collection`, and do not move the service until the owner approves a rename. Implement Python in `apps/research-service`.
+This is the agent guide for the Python research service at `apps/research-service`, the canonical directory approved in ARCHITECTURE section 4. Keep all service code, configuration, tests, and service-specific documentation under this directory.
 
 `PYTHON-API.md` is not in the repository. Do not invent a permanent public contract in several files. Behaviors below are approved. Paths and extra JSON fields are not.
 
@@ -32,7 +32,7 @@ Approved callers and callees:
 
 Do not add LangChain, Groq, Gemini, Prisma, an ORM, BullMQ, or a Node runtime to this service. Do not add Scrapy or a second browser engine.
 
-The exact Python version and package installer are not locked (OD-31). Pin whatever you use in the service's dependency file once the owner accepts the bootstrap, and do not change it casually.
+OD-31 selects pnpm only for the TypeScript workspace; this Python service remains standalone. Python runtime and installer choices are outside OD-31 and must be documented when Python service setup is separately authorized. Do not add Python manifests to the pnpm workspace.
 
 ## 3. FastAPI Structure
 
@@ -265,7 +265,7 @@ Do not log the shared secret, PageSpeed API key, full HTML, or resolved internal
 - Do not use `--single-process`.
 - Do not follow redirects onto private networks.
 - Do not store secrets other than the shared secret in the service environment.
-- Do not create `apps/data-collection` application code beside `apps/research-service`.
+- Do not create a second Python service directory.
 
 ## 17. Definition of Done
 
